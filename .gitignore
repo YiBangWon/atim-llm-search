@@ -1,0 +1,31 @@
+# third-party clones (see README for URL + commit)
+/rc/
+/upimulator/
+/atim_read/
+# raw run data (3 GB); only small per-run summaries are kept
+/runs/**/temp-*
+/runs/**/logs/
+/runs/**/database_*.json
+/runs/**/run.log
+/runs/*.tar
+/runs/**/*.tar
+/runs/round3_discarded_*/
+/runs/smoke*/
+/runs/test_*
+/runs/*/*.log
+# prompt-learning run dirs (principles and meta-prompt outputs are kept)
+/tensify/evolve/round*/
+# local logs and caches
+/logs/
+/setup.log
+__pycache__/
+*.pyc
+# figure copied from the ATiM paper
+/slides/atim_fig14_autotuning.png
+# secrets (never committed; the key lives outside the repo)
+*.env
+.env*
+/pull.log
+/atim_README.md
+/simtest/alloc
+/simtest/thr

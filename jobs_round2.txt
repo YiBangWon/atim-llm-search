@@ -1,0 +1,8 @@
+llm mtv 4096 1 4096 0 256
+llmpim mtv 4096 1 4096 0 256
+llm mmtv 256 512 256 0 256
+llmpim mmtv 256 512 256 0 256
+evo mtv 4096 1 4096 0 1000
+evo mmtv 256 512 256 0 1000
+mcts mtv 4096 1 4096 0 256
+mcts mmtv 256 512 256 0 256

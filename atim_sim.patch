@@ -1,0 +1,361 @@
+diff --git a/python/tvm/meta_schedule/search_strategy/__init__.py b/python/tvm/meta_schedule/search_strategy/__init__.py
+index ffe7e1473..ebb1da0da 100644
+--- a/python/tvm/meta_schedule/search_strategy/__init__.py
++++ b/python/tvm/meta_schedule/search_strategy/__init__.py
+@@ -21,6 +21,8 @@ to generate measure candidates.
+ """
+ 
+ from .evolutionary_search import EvolutionarySearch
++from .mcts_search import MCTSSearchPyFull
++from .llm_guidance import LLMGuidancePolicy
+ from .replay_func import ReplayFunc
+ from .replay_trace import ReplayTrace
+ from .search_strategy import MeasureCandidate, PySearchStrategy, SearchStrategy, create
+diff --git a/src/runtime/profiling.cc b/src/runtime/profiling.cc
+index 85f505419..2a7f99e04 100644
+--- a/src/runtime/profiling.cc
++++ b/src/runtime/profiling.cc
+@@ -877,6 +877,44 @@ PackedFunc WrapTimeEvaluator(PackedFunc pf, Device dev, int number, int repeat,
+                  bench](TVMArgs args, TVMRetValue* rv) mutable {
+     TVMRetValue temp;
+     std::ostringstream os;
++    // [ATIM_SIM] Simulation mode: run on the UPMEM functional simulator and report the
++    // modeled time (host wall time without transfers + modeled transfers + simulated
++    // kernel cycles). The model is deterministic except host time, so we run up to 3
++    // times, take the median, and replicate it `repeat` times for the caller.
++    if (UPMEMDeviceAPI::SimEnabled()) {
++      auto api = UPMEMDeviceAPI::Global();
++      api->Timestamp("start");
++      pf.CallPacked(args, &temp);  // warm-up: allocates DPUs and loads the binary
++      api->Timestamp("end");
++      int runs = std::max(1, std::min(repeat, 3));
++      std::vector<std::vector<double>> res;
++      for (int i = 0; i < runs; ++i) {
++        if (f_preproc != nullptr) f_preproc.CallPacked(args, &temp);
++        api->Timestamp("start");
++        pf.CallPacked(args, &temp);
++        api->Timestamp("end");
++        res.push_back(api->SimModeledTimes());
++      }
++      std::sort(res.begin(), res.end(), [](const std::vector<double>& a,
++                                           const std::vector<double>& b) {
++        return a[0] + a[1] + a[2] < b[0] + b[1] + b[2];
++      });
++      const std::vector<double>& med = res[res.size() / 2];
++      for (int i = 0; i < repeat; ++i) {
++        if (bench) {
++          for (int k = 0; k < 3; ++k) os.write(reinterpret_cast<const char*>(&med[k]), sizeof(double));
++        } else {
++          double total = med[0] + med[1] + med[2];
++          os.write(reinterpret_cast<char*>(&total), sizeof(total));
++        }
++      }
++      std::string blob = os.str();
++      TVMByteArray arr;
++      arr.size = blob.length();
++      arr.data = blob.data();
++      *rv = arr;
++      return;
++    }
+     // skip first time call, to activate lazy compilation components.
+     if (bench) {
+       for (int i = 0; i < 100; i++) {
+diff --git a/src/runtime/upmem/upmem_common.h b/src/runtime/upmem/upmem_common.h
+index ba0e29afc..89962b196 100644
+--- a/src/runtime/upmem/upmem_common.h
++++ b/src/runtime/upmem/upmem_common.h
+@@ -32,6 +32,7 @@ extern "C" {
+ 
+ #include <chrono>
+ #include <string>
++#include <vector>
+ 
+ #include "../workspace_pool.h"
+ 
+@@ -152,6 +153,25 @@ class UPMEMDeviceAPI final : public DeviceAPI {
+   double after_d2h_time;
+ 
+   void* recent_host_address;
++
++  // ---- [ATIM_SIM] simulation-only accounting (active when env ATIM_SIM=1) ----
++  // kind: 0 = dpu_push_xfer, 1 = dpu_broadcast_to, 2 = dpu_copy_to (one DPU)
++  struct SimXfer {
++    int kind;
++    int to_dpu;
++    uint64_t bytes_per_dpu;
++    int n_dpus;
++    bool after_kernel;
++    double wall_ns;
++  };
++  std::vector<SimXfer> sim_xfers;
++  uint64_t sim_kernel_cycles = 0;
++  bool sim_kernel_launched = false;
++  static bool SimEnabled();
++  void SimReset();
++  void SimRecord(int kind, int to_dpu, uint64_t bytes_per_dpu, int n_dpus, double wall_ns);
++  // Modeled times (seconds) of the last call: [before_kernel, kernel, after_kernel]
++  std::vector<double> SimModeledTimes();
+ };
+ 
+ class UPMEMThreadEntry {  // is it necessary?
+diff --git a/src/runtime/upmem/upmem_device_api.cc b/src/runtime/upmem/upmem_device_api.cc
+index 2f74ef209..711804dfd 100644
+--- a/src/runtime/upmem/upmem_device_api.cc
++++ b/src/runtime/upmem/upmem_device_api.cc
+@@ -27,6 +27,9 @@
+ #include <tvm/runtime/registry.h>
+ 
+ #include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include "upmem_common.h"
+@@ -121,7 +124,14 @@ int UPMEMDeviceAPI::AcquireResources(TVMArgs args) {
+   VLOG(3) << "dpu_alloc(" << bank_num << ", disableSafeChecks=1, NULL, &dpu_set)";
+   int attempt = 0;
+   for (; attempt < 10; attempt++) {
+-    if (dpu_alloc(bank_num, "disableSafeChecks=1", &dpu_set) == DPU_OK) {
++    std::string profile = "disableSafeChecks=1";
++    if (SimEnabled()) {
++      // functional simulator: <=512 DPUs -> 8 DPUs/rank, otherwise 32 or 16 DPUs/rank (<=64 ranks)
++      int per = 8;
++      if (bank_num > 512) per = (bank_num % 32 == 0) ? 32 : 16;
++      profile = "backend=simulator,nrDpusPerCi=" + std::to_string(per) + ",disableSafeChecks=1";
++    }
++    if (dpu_alloc(bank_num, profile.c_str(), &dpu_set) == DPU_OK) {
+       break;
+     }
+     if (attempt == 9) {
+@@ -198,9 +208,11 @@ int UPMEMDeviceAPI::TransferHostToDevice(void* handle, uint64_t host_addr, uint6
+                                          int bank_index, int size) {
+   VLOG(3) << "dpu_copy_to(" << bank_index << ", " << std::string(GetSymbolName(handle)) << ", "
+           << in_bank_addr << ", " << host_addr << ", " << size << " * " << GetBytes(handle) << ")";
++{ auto __t0 = std::chrono::high_resolution_clock::now();
+   UPMEM_CALL(dpu_copy_to(dpu_entry[bank_index], GetSymbolName(handle).c_str(),
+                          static_cast<uint32_t>(in_bank_addr) * GetBytes(handle),
+                          HostOffset(handle, host_addr), size * GetBytes(handle)));
++  if (SimEnabled()) SimRecord(2, 1, (uint64_t)size * GetBytes(handle), 1, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::high_resolution_clock::now() - __t0).count()); }
+   return 0;
+ }
+ 
+@@ -213,6 +225,7 @@ int UPMEMDeviceAPI::TransferDeviceToHost(void* handle, uint64_t host_addr, uint6
+ void UPMEMDeviceAPI::Timestamp(std::string type) {
+   // std::cerr << "One or more DPUs are in fault" << std::endl;
+   if (type == "start") {
++    if (SimEnabled()) SimReset();
+     this->entire_start = std::chrono::high_resolution_clock::now();
+   } else if (type == "end") {
+     this->entire_end = std::chrono::high_resolution_clock::now();
+@@ -249,9 +262,11 @@ size_t UPMEMDeviceAPI::ElapsedTime(std::string type) {
+ int UPMEMDeviceAPI::Broadcast(void* handle, uint64_t host_addr, int size) {
+   VLOG(3) << "dpu_broadcast_to(dpu_set, " << GetSymbolName(handle) << ", " << host_addr << ", "
+           << size << " * " << GetBytes(handle) << ", DPU_XFER_DEFAULT)";
++{ auto __t0 = std::chrono::high_resolution_clock::now();
+   UPMEM_CALL(dpu_broadcast_to(dpu_set, GetSymbolName(handle).c_str(), 0,
+                               HostOffset(handle, host_addr), size * GetBytes(handle),
+                               DPU_XFER_DEFAULT));
++  if (SimEnabled()) SimRecord(1, 1, (uint64_t)size * GetBytes(handle), (int)dpu_entry.size(), std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::high_resolution_clock::now() - __t0).count()); }
+   return 0;
+ }
+ 
+@@ -313,16 +328,20 @@ int UPMEMDeviceAPI::PushXfer() {
+     api->last_d2h_start = std::chrono::high_resolution_clock::now();
+     auto t = api->last_d2h_start - kernel_end;
+     before_d2h_time = std::chrono::duration_cast<std::chrono::nanoseconds>(t).count();
++{ auto __t0 = std::chrono::high_resolution_clock::now();
+     UPMEM_CALL(dpu_push_xfer(dpu_set, xfer_direction, GetSymbolName(xfer_handle).c_str(),
+                              static_cast<uint32_t>(xfer_offset) * GetBytes(xfer_handle),
+                              xfer_bulk_size * GetBytes(xfer_handle), DPU_XFER_DEFAULT));
++  if (SimEnabled()) SimRecord(0, 0, (uint64_t)xfer_bulk_size * GetBytes(xfer_handle), (int)dpu_entry.size(), std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::high_resolution_clock::now() - __t0).count()); }
+     api->last_d2h_end = std::chrono::high_resolution_clock::now();
+     auto nt = api->last_d2h_end - api->last_d2h_start;
+     api->d2h_time = std::chrono::duration_cast<std::chrono::nanoseconds>(t).count();
+   } else {
++{ auto __t0 = std::chrono::high_resolution_clock::now();
+     UPMEM_CALL(dpu_push_xfer(dpu_set, xfer_direction, GetSymbolName(xfer_handle).c_str(),
+                              static_cast<uint32_t>(xfer_offset) * GetBytes(xfer_handle),
+                              xfer_bulk_size * GetBytes(xfer_handle), DPU_XFER_DEFAULT));
++  if (SimEnabled()) SimRecord(0, 1, (uint64_t)xfer_bulk_size * GetBytes(xfer_handle), (int)dpu_entry.size(), std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::high_resolution_clock::now() - __t0).count()); }
+   }
+ 
+   VLOG(3) << "dpu_push_xfer(" << xfer_direction << ", " << GetSymbolName(xfer_handle) << ", "
+@@ -346,6 +365,106 @@ int UPMEMDeviceAPI::PushXfer() {
+   return 0;
+ }
+ 
++
++// ---------------- [ATIM_SIM] simulation-only accounting and time model ----------------
++bool UPMEMDeviceAPI::SimEnabled() {
++  static int enabled = -1;
++  if (enabled < 0) {
++    const char* e = std::getenv("ATIM_SIM");
++    enabled = (e != nullptr && std::string(e) == "1") ? 1 : 0;
++  }
++  return enabled == 1;
++}
++
++void UPMEMDeviceAPI::SimReset() {
++  sim_xfers.clear();
++  sim_kernel_cycles = 0;
++  sim_kernel_launched = false;
++}
++
++void UPMEMDeviceAPI::SimRecord(int kind, int to_dpu, uint64_t bytes_per_dpu, int n_dpus,
++                               double wall_ns) {
++  sim_xfers.push_back({kind, to_dpu, bytes_per_dpu, n_dpus, sim_kernel_launched, wall_ns});
++}
++
++// Parameters (env ATIM_SIM_PARAMS, comma separated, all optional):
++//  0 freq_mhz, 1 launch_us,
++//  2 a_h2d_us, 3 bw_h2d_rank_GBs, 4 bw_h2d_total_GBs,
++//  5 a_d2h_us, 6 bw_d2h_rank_GBs, 7 bw_d2h_total_GBs,
++//  8 a_bc_us,  9 bw_bc_rank_GBs,
++// 10 a_one_us, 11 bw_one_GBs, 12 dpus_per_rank
++static std::vector<double> SimParams() {
++  std::vector<double> p = {350, 20, 10, 6.68, 6.68 * 32, 10, 4.74, 4.74 * 32, 10, 16.88, 3, 0.3, 64};
++  if (const char* e = std::getenv("ATIM_SIM_PARAMS")) {
++    std::string s(e);
++    size_t i = 0, start = 0;
++    while (start <= s.size() && i < p.size()) {
++      size_t end = s.find(',', start);
++      std::string tok = s.substr(start, end == std::string::npos ? std::string::npos : end - start);
++      if (!tok.empty()) p[i] = std::stod(tok);
++      i++;
++      if (end == std::string::npos) break;
++      start = end + 1;
++    }
++  }
++  return p;
++}
++
++static double SimXferSeconds(const UPMEMDeviceAPI::SimXfer& x, const std::vector<double>& p) {
++  double per_rank = p[12];
++  double ranks = std::ceil(x.n_dpus / per_rank);
++  double dpus_in_rank = std::min<double>(per_rank, x.n_dpus);
++  double bytes_rank = static_cast<double>(x.bytes_per_dpu) * dpus_in_rank;
++  double bytes_total = static_cast<double>(x.bytes_per_dpu) * x.n_dpus;
++  if (x.kind == 2) return p[10] * 1e-6 + x.bytes_per_dpu / (p[11] * 1e9);
++  if (x.kind == 1) return p[8] * 1e-6 + bytes_rank / (p[9] * 1e9);
++  if (x.to_dpu)
++    return p[2] * 1e-6 + std::max(bytes_rank / (p[3] * 1e9), bytes_total / (p[4] * 1e9));
++  (void)ranks;
++  return p[5] * 1e-6 + std::max(bytes_rank / (p[6] * 1e9), bytes_total / (p[7] * 1e9));
++}
++
++std::vector<double> UPMEMDeviceAPI::SimModeledTimes() {
++  std::vector<double> p = SimParams();
++  double model_before = 0, model_after = 0, wall_before = 0, wall_after = 0;
++  for (auto& x : sim_xfers) {
++    double t = SimXferSeconds(x, p);
++    if (x.after_kernel) {
++      model_after += t;
++      wall_after += x.wall_ns * 1e-9;
++    } else {
++      model_before += t;
++      wall_before += x.wall_ns * 1e-9;
++    }
++  }
++  double host_before =
++      std::chrono::duration_cast<std::chrono::nanoseconds>(kernel_start - entire_start).count() *
++          1e-9 - wall_before;
++  double host_after =
++      std::chrono::duration_cast<std::chrono::nanoseconds>(entire_end - kernel_end).count() *
++          1e-9 - wall_after;
++  double kernel = sim_kernel_cycles / (p[0] * 1e6) + p[1] * 1e-6;
++  if (const char* e = std::getenv("ATIM_SIM_LOG")) {
++    if (FILE* f = fopen(e, "a")) {
++      fprintf(f, "{\"kernel_cycles\": %lu, \"host_before_s\": %.9f, \"host_after_s\": %.9f, \"xfers\": [",
++              (unsigned long)sim_kernel_cycles, host_before, host_after);
++      for (size_t i = 0; i < sim_xfers.size(); i++) {
++        auto& x = sim_xfers[i];
++        fprintf(f, "%s[%d,%d,%lu,%d,%d]", i ? "," : "", x.kind, x.to_dpu,
++                (unsigned long)x.bytes_per_dpu, x.n_dpus, x.after_kernel ? 1 : 0);
++      }
++      fprintf(f, "]}\n");
++      fclose(f);
++    }
++  }
++  return {std::max(0.0, host_before) + model_before, kernel, std::max(0.0, host_after) + model_after};
++}
++
++TVM_REGISTER_GLOBAL("device_api.upmem.sim_modeled_times").set_body([](TVMArgs args, TVMRetValue* rv) {
++  auto t = UPMEMDeviceAPI::Global()->SimModeledTimes();
++  *rv = t[0] + t[1] + t[2];
++});
++
+ TVM_REGISTER_GLOBAL("device_api.upmem").set_body([](TVMArgs args, TVMRetValue* rv) {
+   UPMEMDeviceAPI* api = UPMEMDeviceAPI::Global();
+   *rv = static_cast<void*>(api);
+@@ -355,6 +474,7 @@ TVM_REGISTER_GLOBAL("device_api.upmem.timestamp").set_body([](TVMArgs args, TVMR
+   auto api = UPMEMDeviceAPI::Global();
+   std::string type = args[0];
+   if (type == "start") {
++    if (UPMEMDeviceAPI::SimEnabled()) api->SimReset();
+     api->entire_start = std::chrono::high_resolution_clock::now();
+   } else if (type == "end") {
+     api->entire_end = std::chrono::high_resolution_clock::now();
+diff --git a/src/runtime/upmem/upmem_module.cc b/src/runtime/upmem/upmem_module.cc
+index ed8cc4a76..624296fe5 100644
+--- a/src/runtime/upmem/upmem_module.cc
++++ b/src/runtime/upmem/upmem_module.cc
+@@ -83,6 +83,22 @@ class UPMEMModuleNode : public runtime::ModuleNode {
+           throw dpu_error_to_string(err);
+         }
+ 
++        // [ATIM_SIM] read per-tasklet cycle counters written by the instrumented kernel;
++        // the kernel time is the slowest DPU's slowest tasklet.
++        if (UPMEMDeviceAPI::SimEnabled()) {
++          uint64_t max_cyc = 0;
++          uint32_t cyc[24];
++          for (auto& kv : api->dpu_entry) {
++            memset(cyc, 0, sizeof(cyc));
++            if (dpu_copy_from(kv.second, "__sim_cyc", 0, cyc, sizeof(cyc)) == DPU_OK) {
++              for (int t = 0; t < 24; t++) max_cyc = std::max<uint64_t>(max_cyc, cyc[t]);
++            }
++          }
++          api->sim_kernel_cycles = max_cyc;
++          api->sim_kernel_launched = true;
++          api->kernel_end = std::chrono::high_resolution_clock::now();
++        }
++
+         // struct dpu_set_t dpu;
+ 
+         // FILE* original_stderr = stderr;
+diff --git a/src/target/source/codegen_upmem.cc b/src/target/source/codegen_upmem.cc
+index 60a1f44d9..ece189d9e 100644
+--- a/src/target/source/codegen_upmem.cc
++++ b/src/target/source/codegen_upmem.cc
+@@ -340,9 +340,29 @@ runtime::Module BuildUpmem(IRModule mod, Target target) {
+   // return runtime::Module();
+ 
+   ICHECK(!mod->uuid.empty());
+-  DPUClangCompile(code.str(), tasklet_num, mod->uuid, use_dummy_kernel);
++  std::string final_code = code.str();
++  // [ATIM_SIM] Simulation-only instrumentation: count DPU cycles per tasklet with the
++  // perfcounter so that the runtime can read the kernel cycle count after dpu_launch.
++  if (const char* sim = std::getenv("ATIM_SIM"); sim != nullptr && std::string(sim) == "1") {
++    size_t pos = final_code.find("int main() {");
++    if (pos != std::string::npos) {
++      final_code.replace(pos, std::string("int main() {").size(), "int __atim_main() {");
++      std::string head =
++          "#include <stdint.h>\n#include <perfcounter.h>\n#include <defs.h>\n#include <barrier.h>\n"
++          "__host uint32_t __sim_cyc[24];\nBARRIER_INIT(__sim_barrier, NR_TASKLETS);\n";
++      std::string tail =
++          "\nint main() {\n"
++          "  if (me() == 0) perfcounter_config(COUNT_CYCLES, true);\n"
++          "  barrier_wait(&__sim_barrier);\n"
++          "  int __r = __atim_main();\n"
++          "  __sim_cyc[me()] = (uint32_t)perfcounter_get();\n"
++          "  return __r;\n}\n";
++      final_code = head + final_code + tail;
++    }
++  }
++  DPUClangCompile(final_code, tasklet_num, mod->uuid, use_dummy_kernel);
+ 
+-  return UPMEMModuleCreate(code.str(), "upmem", ExtractFuncInfo(mod), code.str(),
++  return UPMEMModuleCreate(final_code, "upmem", ExtractFuncInfo(mod), final_code,
+                            padded_buffer_size);
+ }
+ 
