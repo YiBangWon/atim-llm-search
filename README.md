@@ -36,7 +36,7 @@ UPMEM 하드웨어 없이 server21에서 ATiM의 탐색과 Reasoning Compiler의
    cd /root/atim && git checkout 4d6dc5d && git apply /work/atim_sim.patch
    cp /work/rc_port/*.py python/tvm/meta_schedule/search_strategy/
    ```
-3. 실행 방법은 아래 각 Round 절에 있습니다.
+3. 실행 방법은 아래 각 Round 절에 있습니다. 실제 UPMEM 서버에서는 먼저 [실제 UPMEM 서버에서 실행](#실제-upmem-서버에서-실행) 절의 설정을 적용합니다.
 
 ## 구성
 
@@ -82,6 +82,54 @@ UPMEM 하드웨어 없이 server21에서 ATiM의 탐색과 Reasoning Compiler의
 ROUND=round2 LLM_BUDGET=100 /work/run_jobs.sh /work/jobs_round2.txt 8   # 여러 개 병렬
 python3 aggregate.py round2   # server21 host에서 결과 표
 ```
+
+## 실제 UPMEM 서버에서 실행
+
+이 저장소의 스크립트는 server21 시뮬레이터용 값으로 고정돼 있습니다. 실제 UPMEM에서 재려면 아래를 먼저 바꿉니다. server21에는 UPMEM이 없어서 이 절차는 코드로만 확인했고, 실제 서버에서 돌려 보지는 않았습니다.
+
+**1. Container:** DPU 장치가 보이도록 `--privileged`로 만들고(ATiM README와 같음), server21용 `--cpuset-cpus 16-63`은 뺍니다.
+
+```bash
+docker run -dit --privileged --name atim_rc -v $PWD:/work -v <key 디렉터리>:/secrets:ro yongwonshin/atim:v0.1 bash
+```
+
+**2. 시뮬레이션 모드와 host thread 제한 끄기** (저장소 root에서)
+
+```bash
+sed -i -e 's/ ATIM_SIM=1$//' -e 's/^export TVM_NUM_THREADS=2 OMP_NUM_THREADS=2 /export /' run_tune.sh
+```
+
+- `ATIM_SIM=1`이 남아 있으면 실제 서버에서도 DPU를 `backend=simulator`로 할당하고, 시간도 모델 값으로 기록합니다. 끄면 patch의 시뮬레이션 코드는 모두 건너뛰고 ATiM 원래 측정 코드가 돕니다. 다시 build할 필요는 없습니다.
+- `TVM_NUM_THREADS=2`, `OMP_NUM_THREADS=2`는 server21의 CPU 사용 제한 때문에 넣은 값입니다. rfactor 프로그램은 DPU별 부분 결과를 host가 여러 thread로 더하므로, 이 제한이 남아 있으면 After 시간이 길어질 수 있습니다.
+
+**3. 시뮬레이터 결과 치우기**
+
+```bash
+mv runs/round3 runs/round3_sim
+```
+
+- `run_jobs3.sh`는 `summary.json`이 이미 있는 run을 건너뜁니다. 저장소에는 시뮬레이터 run 36개의 `summary.json`이 들어 있습니다(evo64, evo16, evo64x, tuni 전부와 rcpim 4개). 치우지 않으면 ATiM 기준값(evo64)은 새로 재지 않고, 실제 하드웨어에서 잰 LLM 결과와 시뮬레이터 ATiM 결과가 한 표에 섞입니다.
+
+**4. 한 번에 job 1개씩 실행** (container 안에서)
+
+```bash
+/work/run_jobs3.sh /work/jobs_round3_a.txt 1
+```
+
+- 두 번째 인자가 동시 실행 수입니다. 여러 job이 같이 돌면 DPU와 host 메모리 대역폭을 나눠 써서 측정값이 흔들리고, DPU가 모자라면 할당에 실패합니다.
+- `jobs_round3_a.txt`는 evo64, evo16, rcpim, tuni, tllm을 workload 4개, seed 0과 42로 512 trial씩 돌립니다(40개).
+
+**5. 결과 표** (저장소 root에서)
+
+```bash
+python3 tensify/aggregate3.py runs/round3 results_round3_hw.md
+```
+
+- 표 머리말의 "Simulator + calibrated time model on server21"은 스크립트에 고정된 문구이므로 무시합니다.
+
+**비교할 때 주의**
+- ATiM 기준값은 같은 서버에서 같은 스크립트의 `evo64`로 잰 값을 씁니다. ATiM 원본 `atim_autotune.py`는 기본값이 1000 trial이고 host thread 제한도 없어서, 512 trial 결과와 바로 비교하면 조건이 다릅니다.
+- `tensify/offline_xgb.tar`(evo64x, tfull)와 `tensify/evolve/principles_final.txt`(tevo, tfull)는 시뮬레이터 측정으로 만든 것입니다. 실제 하드웨어에서 LLM prior의 효과만 보려면 `tllm`과 `tuni`를 비교합니다.
 
 ## 주의
 
