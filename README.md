@@ -171,4 +171,6 @@ python3 tensify/aggregate3.py                   # host에서 results_round3.md �
 **Round 3 실행 기록 (12/10)**
 - **Leaf database 상한 25개:** ATiM의 `PickBestFromDatabase`는 탐색 초반(trial 40% 미만)에 기록이 rfactor 쪽이거나 non-rfactor 쪽 한쪽뿐이면 기록을 개수 제한 없이 모두 돌려줍니다. Leaf는 항상 한쪽 branch만 가지므로 기록이 128개를 넘으면 population 범위를 넘어 heap이 깨졌습니다. 그래서 `CappedTopKDatabase`가 population×0.2(25)개만 돌려주게 했습니다. 수정 전 run은 `runs/round3_discarded_dbbug/`에 있습니다.
 - **API 잔액 소진:** 12/10 06:57 KST에 OpenAI API 잔액이 떨어져 LLM 호출이 429로 실패했습니다. 해당 run은 `runs/round3_discarded_nocredit/`에 있고, 잔액을 채운 뒤 `jobs_round3_e.txt`(28개)로 다시 돌립니다. 이제 우리 방식 코드는 잔액 부족 오류가 나면 run을 바로 멈춥니다.
+- **H2D/kernel/After 분해 수정 (12/12):** `tensify_probe.py`가 프로그램을 잰 뒤 DPU를 반납하지 않아서, 한 번에 여러 개를 재면 두 번째부터 첫 프로그램의 DPU와 kernel로 측정됐습니다. 이 값은 LLM prompt에만 들어가므로 LLM prior를 쓰는 variant(tllm, tevo, tfull)만 영향을 받았고, best 실행 시간 기록은 맞습니다. 이 수정 전에 돌린 세 variant의 결과는 다시 돌려야 합니다. 시뮬레이터나 실제 DPU로는 아직 확인하지 않았습니다.
+  - `principles_final.txt`를 만든 offline 학습 기록에서는 여러 개를 한 번에 잰 8개 값 중 1개(TTV)만 10% 넘게 틀렸습니다.
 - **RC의 조기 종료:** RC 공식 코드는 측정할 새 후보가 한 번이라도 없으면 탐색을 끝냅니다(`rc/python/tvm/meta_schedule/search_strategy/mcts_search.py`, 공식 코드 그대로). 이 경우 집계에서 마지막 best를 이후 trial 수에도 그대로 씁니다.
