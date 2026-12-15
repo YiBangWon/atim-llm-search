@@ -1,0 +1,10 @@
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 918, "completion_tokens": 2865, "reasoning_tokens": 2779, "cached_tokens": 0, "api_latency_s": 20.23}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 1000, "completion_tokens": 3646, "reasoning_tokens": 3550, "cached_tokens": 0, "api_latency_s": 25.26}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 1092, "completion_tokens": 1610, "reasoning_tokens": 1536, "cached_tokens": 0, "api_latency_s": 10.14}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 2715, "completion_tokens": 5193, "reasoning_tokens": 5078, "cached_tokens": 0, "api_latency_s": 30.55}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 2807, "completion_tokens": 2542, "reasoning_tokens": 2452, "cached_tokens": 0, "api_latency_s": 16.57}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 1391, "completion_tokens": 374, "reasoning_tokens": 300, "cached_tokens": 0, "api_latency_s": 3.43}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 1483, "completion_tokens": 219, "reasoning_tokens": 150, "cached_tokens": 0, "api_latency_s": 2.73}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 3016, "completion_tokens": 1542, "reasoning_tokens": 1452, "cached_tokens": 0, "api_latency_s": 10.51}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 1484, "completion_tokens": 397, "reasoning_tokens": 332, "cached_tokens": 0, "api_latency_s": 3.93}
+{"model": "gpt-6-luna", "effort": "xhigh", "prompt_tokens": 3017, "completion_tokens": 1099, "reasoning_tokens": 1024, "cached_tokens": 0, "api_latency_s": 9.44}
